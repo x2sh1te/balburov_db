@@ -1,0 +1,113 @@
+do $$
+begin
+    -- справочник групп номенклатуры.
+    create table if not exists public.dim_categories (
+        external_id bigint primary key,
+        name text not null
+    );
+
+    alter table public.dim_categories
+        add column if not exists id bigint generated always as identity;
+
+    create unique index if not exists dim_categories_id_uidx
+        on public.dim_categories (id);
+
+    -- справочник базовых единиц из уже загруженных данных postgresql.
+    create table if not exists public.dim_measurement_units (
+        id bigint generated always as identity primary key,
+        name text not null unique
+    );
+
+    insert into public.dim_measurement_units (name)
+    select distinct trim(base_name)
+    from public.dim_ranges
+    where nullif(trim(base_name), '') is not null
+    on conflict (name) do nothing;
+
+    -- таблица фактов закупок. одна запись — одна позиция закупки.
+    create table if not exists public.fact_purchases (
+        id bigint generated always as identity,
+        product_id bigint not null,
+        measurement_unit_id bigint not null,
+        category_id bigint not null,
+        vendor_id bigint not null,
+        quantity numeric(18,4) not null,
+        amount numeric(18,2) not null,
+        inserted_at timestamptz not null default current_timestamp,
+        time_id integer not null,
+        constraint pk_fact_purchases primary key (id)
+    );
+
+    -- переход со старой структуры таблицы фактов.
+    if exists (
+        select 1
+        from information_schema.columns
+        where table_schema = 'public'
+          and table_name = 'fact_purchases'
+          and column_name = 'range_id'
+    ) then
+        lock table public.fact_purchases in access exclusive mode;
+
+        if exists (select 1 from public.fact_purchases) then
+            raise exception 'в таблице есть закупки. сначала нужно перенести их ключи.';
+        end if;
+
+        alter table public.fact_purchases
+            drop constraint fact_purchases_product_id_fkey,
+            drop constraint fact_purchases_range_id_fkey,
+            drop constraint fact_purchases_category_id_fkey,
+            drop constraint fact_purchases_vendor_id_fkey,
+            drop constraint fact_purchases_time_id_fkey,
+            alter column id add generated always as identity;
+
+        alter table public.fact_purchases
+            rename column range_id to measurement_unit_id;
+    end if;
+
+    -- связи с ресурсами.
+    if not exists (
+        select 1
+        from pg_constraint
+        where conrelid = 'public.fact_purchases'::regclass
+          and conname = 'fk_fact_purchases_product'
+    ) then
+        alter table public.fact_purchases
+            add constraint fk_fact_purchases_product
+                foreign key (product_id) references public.dim_products (id),
+            add constraint fk_fact_purchases_measurement_unit
+                foreign key (measurement_unit_id) references public.dim_measurement_units (id),
+            add constraint fk_fact_purchases_category
+                foreign key (category_id) references public.dim_categories (id),
+            add constraint fk_fact_purchases_vendor
+                foreign key (vendor_id) references public.dim_vendors (id),
+            add constraint fk_fact_purchases_time
+                foreign key (time_id) references public.dim_time (id);
+    end if;
+
+    -- комментарии к ключам.
+    comment on constraint pk_fact_purchases on public.fact_purchases
+        is 'первичный ключ факта закупки';
+    comment on constraint fk_fact_purchases_product on public.fact_purchases
+        is 'товар из справочника номенклатуры';
+    comment on constraint fk_fact_purchases_measurement_unit on public.fact_purchases
+        is 'базовая единица измерения количества';
+    comment on constraint fk_fact_purchases_category on public.fact_purchases
+        is 'группа номенклатуры';
+    comment on constraint fk_fact_purchases_vendor on public.fact_purchases
+        is 'поставщик';
+    comment on constraint fk_fact_purchases_time on public.fact_purchases
+        is 'месяц закупки';
+
+    -- комментарии к полям.
+    comment on table public.fact_purchases is 'одна позиция закупки';
+    comment on column public.fact_purchases.id is 'внутренний код закупки, выдаётся автоматически';
+    comment on column public.fact_purchases.product_id is 'внутренний код товара';
+    comment on column public.fact_purchases.measurement_unit_id is 'внутренний код базовой единицы';
+    comment on column public.fact_purchases.category_id is 'внутренний код группы товара';
+    comment on column public.fact_purchases.vendor_id is 'внутренний код поставщика';
+    comment on column public.fact_purchases.quantity is 'количество в базовой единице';
+    comment on column public.fact_purchases.amount is 'сумма позиции закупки';
+    comment on column public.fact_purchases.inserted_at is 'время вставки записи';
+    comment on column public.fact_purchases.time_id is 'код месяца закупки';
+end;
+$$;
